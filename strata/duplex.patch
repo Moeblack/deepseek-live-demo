@@ -1,0 +1,314 @@
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index a31d9c7..6bd96b0 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -135,6 +135,8 @@ public:
+ 
+     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
+     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
++    // Optional graph-stable device buffer: active flag, then one visual row. Set before capture.
++    const float* inject_row = nullptr;
+     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+     /// Spec S2 (STRATA_UBTREE): verify a compact T<=8 rooted tree (Bole/TreeWY GDN + QSA ancestor append).
+     bool run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
+diff --git a/engine/include/strata/kernels/verify_kernels.hpp b/engine/include/strata/kernels/verify_kernels.hpp
+index 75ed9e7..773f10b 100644
+--- a/engine/include/strata/kernels/verify_kernels.hpp
++++ b/engine/include/strata/kernels/verify_kernels.hpp
+@@ -233,6 +233,7 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
+                           uint64_t row_groups, float* out, void* stream);
+ /// R[t][c][:] = x[t][:] for the hc streams.
+ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream);
++void inject_visual_row(const float* row, float* R, int64_t n_embd, int hc, void* stream);
+ /// out[:n_embd] = the mean of the hc streams of ONE row R[hc][n_embd] (the DFlash2 drafter's target features; only the
+ /// STRATA_TAP_FILE hook calls it).
+ void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* stream);
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 52b529f..d1cc948 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -2101,6 +2101,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     }
+ 
+ #ifdef STRATA_WITH_LOOP
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
++    if (inject_row && T == 1 && lb_ == 0) inject_visual_row(inject_row, R_, N, (int) HC, cs);
++#endif
+     // execution schedule (0..n_layers-1 when loop adapter is off or bypassed; expands core passes when on)
+     const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
+ #else
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index daa3251..041f6b0 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -4338,6 +4338,17 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
+     check("embedding_gather_dev");
+ }
+ 
++// Captured once; the host uploads a row only for a forced image_pad window.
++__global__ void inject_visual_kernel(const float* row, float* R, int64_t n, int hc) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n * hc && row[0] != 0.0f) R[i] = row[1 + i % n];
++}
++
++void inject_visual_row(const float* row, float* R, int64_t n, int hc, void* stream) {
++    inject_visual_kernel<<<(unsigned) ((n * hc + 255) / 256), 256, 0, (cudaStream_t) stream>>>(row, R, n, hc);
++    check("inject_visual_row");
++}
++
+ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
+     broadcast_streams_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
+                                (cudaStream_t) stream>>>(x, R, n_embd, hc);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 0d236e2..70c8acc 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -116,6 +116,7 @@
+ #include "strata/core/spill_gate.hpp"
+ #include "strata/core/pcie_share_rule.hpp"
+ #include "strata/core/verify.hpp"
++#include "serve_inject.hpp"
+ #include "strata/core/mtp.hpp"
+ #include "strata/core/gated_proposal.hpp"
+ #if defined(STRATA_HAVE_DFLASH2)
+@@ -15451,6 +15452,24 @@ int main(int argc, char** argv) {
+         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+         if (peer.valid()) ver.set_peer(&peer, 0);
+         if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
++        // --spec is also the graph capacity (IQ packs need >=2); only active drafters matter.
++#if defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
++        const bool inject_on = o.batch <= 0 && n_stages == 1 && !multi_gpu && !use_mtp && !use_df2 &&
++                               o.suffix_draft == 0 && o.lookup_chain == 0 && !strata::kernels::loop_adapter().loaded();
++#else
++        const bool inject_on = false;
++#endif
++        struct InjectDeviceRow {
++            float* ptr = nullptr;
++            ~InjectDeviceRow() { if (ptr) cudaFree(ptr); }
++        } inject_dev;
++        const float inject_off = 0.0f;
++        if (inject_on && o.vision) {
++            if (cudaMalloc(&inject_dev.ptr, (g.n_embd + 1) * sizeof(float)) == cudaSuccess &&
++                cudaMemcpy(inject_dev.ptr, &inject_off, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess)
++                ver.inject_row = inject_dev.ptr;
++            else (void) cudaGetLastError();   // optional; ordinary GENI can still use the prefill path
++        }
+         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
+                       batch_max_t(), err) ||
+             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+@@ -18233,7 +18252,14 @@ int main(int argc, char** argv) {
+             };
+             while (getline_fd(l)) {
+                 if (!l.empty() && l.back() == '\r') l.pop_back();
+-                if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
++                if (l == "STOP") {
++                    st->stop_req.store(true);
++                    g_prompt_stop_req.store(true);
++                    // Pair notification with the wait mutex so STOP cannot race the predicate-to-sleep gap.
++                    std::lock_guard<std::mutex> wake(st->mu);
++                    st->cv.notify_one();
++                    continue;
++                }
+                 std::lock_guard<std::mutex> lk(st->mu);
+                 // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
+                 // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
+@@ -18631,7 +18657,8 @@ int main(int argc, char** argv) {
+             }
+         }
+         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
++        std::printf("READY %lld stop hold holdb%s%s\n", (long long) o.max_context,
++                    inject_on ? " inject inject_wait" : "", ver.inject_row ? " inject_images" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+         std::fflush(stdout);
+         std::string line;
+         int64_t rounds = 0;
+@@ -22384,6 +22411,11 @@ int main(int argc, char** argv) {
+                 std::fflush(stdout);
+                 continue;
+             }
++            if (strata::program::is_injection(line)) {
++                std::printf("INJECT_ERR %s\n", inject_on ? "idle" : "unsupported");
++                std::fflush(stdout);
++                continue;
++            }
+             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
+             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
+             if (is_gen) {
+@@ -27002,7 +27034,59 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+ #endif
++            strata::program::ServeInjection injected;
++            bool injected_images = false;
++            int64_t inject_room = o.max_context - 8 - n - max_new;
++            auto inject_error = [](const char* why) {
++                std::printf("INJECT_ERR %s\n", why);
++                std::fflush(stdout);
++            };
++            // Only pop the front of this GEN's FIFO. Never take a later request's input.
++            auto take_injection = [&]() -> std::string {
++                std::unique_lock<std::mutex> lock(in_mu);
++                if (in_lines.empty() || !strata::program::is_injection(in_lines.front())) return {};
++                if (in_lines.front() == "INJECT_WAIT") {
++                    in_lines.pop_front();
++                    lock.unlock();
++                    if (cudaDeviceSynchronize() != cudaSuccess) { inject_error("sync"); return {}; }
++                    std::printf("INJECT_READY\n");
++                    std::fflush(stdout);
++                    lock.lock();
++                    if (!in_cv.wait_for(lock, std::chrono::seconds(30), [&] {
++                            return stop_req.load() || in_eof || !in_lines.empty();
++                        })) { inject_error("timeout"); return {}; }
++                    if (stop_req.load() || in_lines.empty() || !strata::program::is_injection(in_lines.front())) {
++                        inject_error("interrupted"); return {};
++                    }
++                }
++                std::string cmd = std::move(in_lines.front());
++                in_lines.pop_front();
++                return cmd;
++            };
+             while (!pl_ran && !cancelled && produced_n < cap_now()) {
++                if (inject_on && !first_window && injected.ids.empty()) {
++                    const std::string cmd = take_injection();
++                    if (!cmd.empty()) {
++                        const char* why = cmd == "INJECT_WAIT" ? "already_waiting" : injected.parse(cmd, inject_room, ver.vocab(), kImagePad, g.n_embd,
++                                                         p + 1, mrope_host, ver.inject_row != nullptr);
++                        if (why) {
++                            inject_error(why);
++                            injected = {};
++                        } else if (!injected.positions.empty()) {
++                            // p is the pending generated token. All preceding rotations stay intact.
++                            auto* suffix = mrope_host.data() + (size_t) (p + 1) * 3;
++                            std::copy(injected.positions.begin(), injected.positions.end(), suffix);
++                            if (cudaMemcpy(d_mrope + (size_t) (p + 1) * 3, suffix, injected.positions.size() * sizeof(int32_t),
++                                           cudaMemcpyHostToDevice) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
++                                std::printf("ERR image position upload failed\n"); return 1;
++                            }
++                            mrope_identity = false;
++                            injected_images = true;
++                        }
++                    }
++                    if (stop_req.load()) { finish = "cancel"; break; }
++                }
++                if (!injected.ids.empty()) strata::core::progress_beat();
+                 int T = 1;
+                 policy.set_context(p);
+                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+@@ -27358,7 +27442,18 @@ int main(int argc, char** argv) {
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                 if (ss.shared_kv && ss.shared_kv->arena && shared_kv_min_free_pages() < (int64_t) T)
+                     (void) evict_idle_shared_kv((int64_t) T, -1, admit_slot, /*ignore_in_main=*/false, /*allow_evict_main=*/false);
++                const float* visual = injected.current_row();
++                // The captured verifier can run on a non-blocking stream. A pageable host upload alone
++                // need not be visible there when cudaMemcpy returns.
++                if (visual && (cudaMemcpy(inject_dev.ptr, visual, (g.n_embd + 1) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
++                               cudaDeviceSynchronize() != cudaSuccess)) {
++                    std::printf("ERR image row upload failed\n"); return 1;
++                }
+                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                if (visual && (cudaMemcpy(inject_dev.ptr, &inject_off, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
++                               cudaDeviceSynchronize() != cudaSuccess)) {
++                    std::printf("ERR image row reset failed\n"); return 1;
++                }
+                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
+                        err.find("out of memory") != std::string::npos) {
+                     --T;
+@@ -27516,7 +27611,19 @@ int main(int argc, char** argv) {
+                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
+                 first_window = false;
+                 bool eos = false;
+-                for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
++                // Each forced ID becomes the next x. It traverses the very same verifier,
++                // commit, PLE and penalty history as a generated ID but is never emitted.
++                const bool forcing = injected.cursor < injected.ids.size();
++                if (forcing) {
++                    outv[0] = injected.ids[injected.cursor++];
++                } else if (!injected.ids.empty()) {
++                    // The final input row has actually committed. Its logits produce the next T.
++                    std::printf("INJECTED %lld %lld %lld\n", (long long) injected.ids.size(),
++                                (long long) produced_n, (long long) consumed.size());
++                    inject_room -= (int64_t) injected.ids.size();
++                    injected = {};
++                }
++                for (int i = merged ? a : 0; !forcing && i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
+                     emit_token(outv[(size_t) i]);
+                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
+                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
+@@ -27639,6 +27746,7 @@ int main(int argc, char** argv) {
+                 x = outv[(size_t) a];
+                 p += a + 1;
+             }
++            if (!injected.ids.empty()) inject_error("interrupted");
+             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
+             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
+             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
+@@ -27821,7 +27929,8 @@ int main(int argc, char** argv) {
+                 // (the checkpoints taken while reading it are still good)
+                 live.swap(consumed);
+                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
+-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
++                // The original GENI image-key list does not describe mid-stream pictures.
++                live_ok = o.prompt_cache > 0 && req_ckpt && !injected_images && injected.ids.empty();
+                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+                        pp_reached <= (int64_t) cur.size()) {
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 462021b..c80c21a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -990,6 +990,8 @@ class StrataEngine:
+             if line.startswith("READY"):
+                 f = line.split()
+                 self.max_context = int(f[1])
++                self.can_inject = "inject" in f[2:]
++                self.inject_images = "inject_images" in f[2:] and "inject_wait" in f[2:]
+                 self.can_stop = "stop" in f[2:]
+                 self.can_hold = "hold" in f[2:]
+                 self.can_hold_batch = "holdb" in f[2:]
+@@ -2936,7 +2938,7 @@ class StrataEngine:
+                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+         return view
+ 
+-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
++    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, duplex=None):
+         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
+         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
+         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+@@ -3021,6 +3023,9 @@ class StrataEngine:
+                 beat = heard
+                 if stall_state:
+                     stall_state.clear()
++                if duplex is not None and line.startswith("INJECT"):
++                    duplex.control(line.strip())
++                    continue
+                 if line.startswith("T "):
+                     allow = silence
+                     if cancel.is_set():
+@@ -6070,7 +6075,7 @@ class Service:
+             self.prompts.forget(ids)
+ 
+ 
+-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
++    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None, *, turn_held=False):
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
+         prompt; with thinking, Service.run writes it once the thinking is over."""
+@@ -6176,7 +6181,7 @@ class Service:
+             # run on the GPU at the same time - an encode during a running request left that request stuck at
+             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
+             # same FIFO as the requests.
+-        with (self._turn(cancel) if images else contextlib.nullcontext()), \
++        with (self._turn(cancel) if images and not turn_held else contextlib.nullcontext()), \
+                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
+             if images:
+                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+@@ -10541,6 +10546,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     httpd = serve(svc, host=a.host, port=a.port)
+     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
+     svc.start_idle_unload()
++    if os.getenv("STRATA_DUPLEX_PORT"):
++        from . import duplex
++        duplex.start(svc, int(os.environ["STRATA_DUPLEX_PORT"]))
+     svc.start_vision_idle()
+     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
+     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
